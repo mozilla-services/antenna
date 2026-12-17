@@ -16,7 +16,7 @@ dependencies = [
     "isodate",
     "markus[datadog]",
     "more-itertools",
-    "sentry-sdk",
+    "sentry-sdk<3",
 ]
 
 [dependency-groups]
