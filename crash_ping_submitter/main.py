@@ -17,11 +17,11 @@ to live in webservices-infra/socorro/tf/modules/crash_ping_submitter.
 
 import base64
 import gzip
-import json
 import logging
 
 import flask
 import functions_framework
+import msgspec
 
 LOGGER = logging.getLogger(__name__)
 logging.basicConfig(
@@ -31,6 +31,67 @@ logging.basicConfig(
 
 class MalformedMessage(Exception):
     """Raised when a message is malformed and can't be processed correctly."""
+
+
+class GleanClientInfo(msgspec.Struct, frozen=True):
+    client_id: str | None = None
+
+
+class GleanCrashPing(msgspec.Struct, frozen=True):
+    client_info: GleanClientInfo
+
+
+class MessageAttributes(msgspec.Struct, frozen=True):
+    document_id: str | None = None
+
+
+class PubSubMessage(msgspec.Struct, frozen=True):
+    # potentially gzipped, base64-encoded payload (which should be a CrashPing)
+    data: str
+    attributes: MessageAttributes = MessageAttributes()
+
+    def decode_crash_ping(self) -> GleanCrashPing:
+        """Decode the crash ping in the ``data`` field.
+
+        :returns: the GleanCrashPing
+
+        :raises MalformedMessage: if the data can't be base64 decoded, is
+        gzipped but truncated, is not JSON or has a non-object payload.
+
+        """
+        try:
+            # gcloud encodes bytes fields with url-safe base64, while a
+            # Pub/Sub POST message encodes bytes fields with standard base64.
+            # Using the altchars option allows us to handle both scenarios.
+            raw = base64.b64decode(self.data, altchars=b"-_")
+        except ValueError as exc:
+            raise MalformedMessage(f"Data is not base64: {exc}.") from exc
+
+        # The Glean pipeline compresses payloads, unless it hits a compression
+        # error.
+        # https://github.com/mozilla/gcp-ingestion/blob/65efa337e606226c01fb2411869c21cb9147bbc1/ingestion-beam/src/main/java/com/mozilla/telemetry/transforms/CompressPayload.java#L64-L71
+        #
+        # The message.attributes.client_compression in the payload refers
+        # to a separate, earlier compression from the client during upload, so
+        # we cannot rely on it to check.
+        # https://github.com/mozilla/gcp-ingestion/blob/65efa337e606226c01fb2411869c21cb9147bbc1/ingestion-beam/src/main/java/com/mozilla/telemetry/transforms/DecompressPayload.java#L81-L83
+        try:
+            raw = gzip.decompress(raw)
+        except gzip.BadGzipFile as exc:
+            LOGGER.warning("Crash ping data was not gzipped: %s.", exc)
+        except EOFError as exc:
+            raise MalformedMessage(f"Data is gzipped but truncated: {exc}.") from exc
+
+        try:
+            return msgspec.json.decode(raw, type=GleanCrashPing)
+        except msgspec.DecodeError as exc:
+            raise MalformedMessage(f"Failed to decode crash ping data: {exc}.") from exc
+
+
+class PubSubEnvelope(msgspec.Struct, frozen=True):
+    """The payload of a pub/sub push subscription."""
+
+    message: PubSubMessage
 
 
 @functions_framework.errorhandler(MalformedMessage)
@@ -50,85 +111,30 @@ def handle_malformed_message(exc):
     return flask.jsonify({"msg": str(exc)}), 400
 
 
-def decode_crash_ping(data):
-    """Decode the crash ping in the ``data`` field of a Pub/Sub message.
-
-    :arg str data: the base64 encoded, usually gzipped, message data
-
-    :returns: the crash ping as a dict
-
-    :raises MalformedMessage: if the data can't be base64 decoded, is
-    gzipped but truncated, is not JSON or has a non-object payload.
-
-    """
-    try:
-        # gcloud encodes bytes fields with url-safe base64, while a
-        # Pub/Sub POST message encodes bytes fields with standard base64.
-        # Using the altchars option allows us to handle both scenarios.
-        raw = base64.b64decode(data, altchars=b"-_")
-    except ValueError as exc:
-        raise MalformedMessage(f"Data is not base64: {exc}.") from exc
-
-    # The Glean pipeline compresses payloads, unless it hits a compression
-    # error.
-    # https://github.com/mozilla/gcp-ingestion/blob/65efa337e606226c01fb2411869c21cb9147bbc1/ingestion-beam/src/main/java/com/mozilla/telemetry/transforms/CompressPayload.java#L64-L71
-    #
-    # The message.attributes.client_compression in the payload refers
-    # to a separate, earlier compression from the client during upload, so
-    # we cannot rely on it to check.
-    # https://github.com/mozilla/gcp-ingestion/blob/65efa337e606226c01fb2411869c21cb9147bbc1/ingestion-beam/src/main/java/com/mozilla/telemetry/transforms/DecompressPayload.java#L81-L83
-    try:
-        raw = gzip.decompress(raw)
-    except gzip.BadGzipFile as exc:
-        LOGGER.warning("Crash ping data was not gzipped: %s.", exc)
-    except EOFError as exc:
-        raise MalformedMessage(f"Data is gzipped but truncated: {exc}.") from exc
-
-    try:
-        crash_ping = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise MalformedMessage(f"Data is not JSON: {exc}.") from exc
-
-    if not isinstance(crash_ping, dict):
-        raise MalformedMessage("Crash ping is not a JSON object.")
-
-    return crash_ping
-
-
 @functions_framework.http
 def handle_crash_ping(request: flask.Request):
     """Handle one crash ping delivered by a Pub/Sub push subscription."""
     envelope = request.get_json(silent=True)
-    if not isinstance(envelope, dict):
-        raise MalformedMessage("Request body is not a JSON object.")
 
-    message = envelope.get("message")
-    if not isinstance(message, dict):
-        raise MalformedMessage("Request body has no Pub/Sub message.")
+    try:
+        envelope = msgspec.convert(envelope, PubSubEnvelope)
+    except msgspec.DecodeError as exc:
+        raise MalformedMessage(f"Failed to decode pubsub envelope: {exc}.") from exc
 
-    data = message.get("data")
-    if not data:
-        raise MalformedMessage("Pub/Sub message has no data.")
-
-    crash_ping = decode_crash_ping(data)
-
-    client_info = crash_ping.get("client_info")
-    if not isinstance(client_info, dict):
-        raise MalformedMessage("Crash ping has no client_info, or it is not a dict.")
-
-    attributes = message.get("attributes") or {}
-    document_id = attributes.get("document_id")
-    glean_client_id = client_info.get("client_id")
+    crash_ping = envelope.message.decode_crash_ping()
 
     # FIXME(bdanforth): CRINGE-370: Submit the crash ping to Antenna. For now,
     # this only checks that we can get the Glean client id from a crash ping.
-    if glean_client_id is None:
-        LOGGER.warning("Crash ping has no client id: document_id=%s.", document_id)
+    if crash_ping.client_info.client_id is None:
+        LOGGER.warning(
+            "Crash ping has no client id: document_id=%s.",
+            envelope.message.attributes.document_id,
+        )
     else:
         LOGGER.info(
             "Crash ping has a client id: glean_client_id=%s, document_id=%s.",
-            glean_client_id,
-            document_id,
+            crash_ping.client_info.client_id,
+            envelope.message.attributes.document_id,
         )
 
     return {"msg": "ok"}

@@ -123,20 +123,18 @@ def test_malformed_envelope(body):
         # Decompressing this raises gzip.BadGzipFile, so it falls through to
         # being parsed as JSON, which is where it fails.
         pytest.param(
-            b"\x1f\x8bnot actually gzip", "Data is not JSON", id="corrupt_gzip"
+            b"\x1f\x8bnot actually gzip", "JSON is malformed", id="corrupt_gzip"
         ),
-        pytest.param(b"{not json}", "Data is not JSON", id="data_is_not_json"),
-        pytest.param(
-            b"[]", "Crash ping is not a JSON object", id="crash_ping_is_not_an_object"
-        ),
+        pytest.param(b"{not json}", "JSON is malformed", id="data_is_not_json"),
+        pytest.param(b"[]", "Expected `object`", id="crash_ping_is_not_an_object"),
         pytest.param(
             b"{}",
-            "Crash ping has no client_info, or it is not a dict.",
+            "Object missing required field `client_info`.",
             id="no_client_info",
         ),
         pytest.param(
             b'{"client_info": "nope"}',
-            "Crash ping has no client_info, or it is not a dict.",
+            "Expected `object`, got `str` - at `\\$.client_info`.",
             id="client_info_is_not_an_object",
         ),
     ],
