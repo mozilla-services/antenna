@@ -9,6 +9,7 @@ version = "1.0.0"  # Required, but unused
 requires-python = "==3.11.*"
 dependencies = [
     "functions-framework",
+    "msgspec",
 ]
 
 [dependency-groups]
